@@ -34,6 +34,7 @@
 #include <scheduler.h>
 #include <serialize.h>
 #include <span.h>
+#include <streams.h>
 #include <tinyformat.h>
 #include <util/btcsignals.h>
 #include <util/fs.h>
@@ -1798,6 +1799,67 @@ void CConnman::AcceptConnection(const ListenSocket& hListenSocket) {
     hListenSocket.AddSocketPermissionFlags(permission_flags);
 
     CreateNodeFromAcceptedSocket(std::move(sock), permission_flags, addr_bind, addr);
+}
+
+bool CConnman::RecordInboundAttempt(const CNetAddr& addr, NodeClock::time_point now)
+{
+    AssertLockNotHeld(m_recent_inbound_mutex);
+
+    // Start the key with the BIP155 serialization of the address, i.e. its
+    // network id and length followed by the address bytes. With the bare
+    // bytes, addresses of different networks would only be told apart by
+    // their length, and Tor and I2P addresses have the same length.
+    std::vector<unsigned char> key;
+    VectorWriter{key, /*nPosIn=*/0} << CNetAddr::V2(addr);
+    // Key IPv6 by /48: the entity this targets controls a whole /48 and could
+    // otherwise use a fresh /64 (or address) per attempt. Honest nodes that
+    // share a /48 are lumped together, which costs them little: it takes
+    // three attempts from the /48 within a window for one of them to be
+    // refused, and only while we are full. IPv4, Tor, I2P and CJDNS keep the
+    // full address. For tunnelled IPv6 the first 48 bits are not a site
+    // prefix: 6to4 (2002::/16) embeds the IPv4 address there, so it is keyed
+    // like IPv4, while Teredo (2001::/32) clients are lumped together by the
+    // first half of their server's IPv4 address.
+    if (addr.IsIPv6()) key.resize(/*network id and length*/ 2 + /*48 bits*/ 6);
+
+    LOCK(m_recent_inbound_mutex);
+    const auto elapsed{now - m_recent_inbound_rotated};
+    if (elapsed >= 2 * INBOUND_RECONNECT_WINDOW) {
+        // No rotation for more than two windows: both filters are stale.
+        m_recent_inbound_cur.reset();
+        m_recent_inbound_prev.reset();
+        m_recent_inbound_rotated = now;
+    } else if (elapsed >= INBOUND_RECONNECT_WINDOW) {
+        std::swap(m_recent_inbound_cur, m_recent_inbound_prev);
+        m_recent_inbound_cur.reset();
+        // Advance by exactly one window instead of to `now`: rotating late
+        // must not extend the lifetime of the entries being rotated.
+        m_recent_inbound_rotated += INBOUND_RECONNECT_WINDOW;
+    }
+    // The filters can't count, so a key uses one entry per attempt it made in
+    // a window, up to the threshold: key+1 for its first attempt, key+2 for
+    // its second, and so on. Attempts are only ever recorded in the current
+    // window, so they age out with the window they were made in instead of
+    // being refreshed by later ones.
+    key.push_back(0);
+    const auto attempts_in{[&](const CRollingBloomFilter& filter) EXCLUSIVE_LOCKS_REQUIRED(m_recent_inbound_mutex) {
+        for (int n{INBOUND_RECONNECT_THRESHOLD}; n > 0; --n) {
+            key.back() = static_cast<unsigned char>(n);
+            if (filter.contains(key)) return n;
+        }
+        return 0;
+    }};
+    const int in_cur{attempts_in(m_recent_inbound_cur)};
+    const int in_prev{attempts_in(m_recent_inbound_prev)};
+    // Inserting only what the count advances to caps the inserts per key per
+    // window at the threshold: every insert counts towards the filter's own
+    // generation rollover, and an address that retries every second must not
+    // push the others out.
+    if (in_cur < INBOUND_RECONNECT_THRESHOLD) {
+        key.back() = static_cast<unsigned char>(in_cur + 1);
+        m_recent_inbound_cur.insert(key);
+    }
+    return in_cur + in_prev >= INBOUND_RECONNECT_THRESHOLD;
 }
 
 void CConnman::CreateNodeFromAcceptedSocket(std::unique_ptr<Sock>&& sock,
