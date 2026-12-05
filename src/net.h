@@ -1380,7 +1380,7 @@ public:
      *                                a peer to evict (all eligible peers are protected)
      *                                so that the caller can deal with this.
      */
-    bool EvictTxPeerIfFull(std::optional<NodeId> protect_peer = std::nullopt) EXCLUSIVE_LOCKS_REQUIRED(!m_nodes_mutex);
+    bool EvictTxPeerIfFull(std::optional<NodeId> protect_peer = std::nullopt, std::optional<NodeId> evict_for = std::nullopt) EXCLUSIVE_LOCKS_REQUIRED(!m_nodes_mutex);
     /** Whether we have more inbound tx-relaying peers than allowed. */
     bool InboundTxRelayOverLimit() const EXCLUSIVE_LOCKS_REQUIRED(!m_nodes_mutex);
 
@@ -1588,7 +1588,7 @@ private:
      * @param[in] protect_peer              Protect peer with node id
      * @return                              True if a node was marked for disconnect
      */
-    bool AttemptToEvictConnection(bool evict_tx_relay_peer_only, std::optional<NodeId> protect_peer = std::nullopt) EXCLUSIVE_LOCKS_REQUIRED(!m_nodes_mutex);
+    bool AttemptToEvictConnection(bool evict_tx_relay_peer_only, std::optional<NodeId> protect_peer = std::nullopt, std::optional<NodeId> evict_for = std::nullopt, const CService* evict_for_addr = nullptr) EXCLUSIVE_LOCKS_REQUIRED(!m_nodes_mutex);
 
     /**
      * Open a new P2P connection.

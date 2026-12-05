@@ -5409,6 +5409,8 @@ bool PeerManagerImpl::MaybeDisconnectForTxRelayCapacity(CNode& node, const std::
 {
     if (!node.IsInboundConn() || !node.m_relays_txs) return false;
 
+    const std::string user_agent{WITH_LOCK(node.m_subver_mutex, return node.cleanSubVer.empty() ? "<no user agent>" : node.cleanSubVer)};
+
     // The flag describes what the peer's address had been doing when it
     // connected, so only act on it while the connection is still that young.
     // A version message arrives right away, but filterload/filterclear can
@@ -5418,12 +5420,12 @@ bool PeerManagerImpl::MaybeDisconnectForTxRelayCapacity(CNode& node, const std::
         // Don't evict an existing tx-relaying peer for an address that was
         // here a moment ago. Drop this peer instead, unless there is room.
         if (!m_connman.InboundTxRelayOverLimit()) return false;
-        LogDebug(BCLog::NET, "tx-relay inbound slots full and peer reconnected too soon - connection dropped after %s message, %s\n", msg_type, node.LogPeer());
+        LogDebug(BCLog::NET, "tx-relay inbound slots full and peer reconnected too soon - connection dropped after %s message, %s, useragent=%s\n", msg_type, node.LogPeer(), user_agent);
         node.fDisconnect = true;
         return true;
     }
 
-    if (m_connman.EvictTxPeerIfFull(protect_peer)) return false;
+    if (m_connman.EvictTxPeerIfFull(protect_peer, /*evict_for=*/node.GetId())) return false;
 
     LogDebug(BCLog::NET, "failed to find a tx-relaying eviction candidate - connection dropped after %s message, peer=%d\n", msg_type, node.GetId());
     node.fDisconnect = true;
