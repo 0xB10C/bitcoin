@@ -1713,7 +1713,7 @@ std::pair<size_t, bool> CConnman::SocketSendData(CNode& node) const
  *   to forge.  In order to partition a node the attacker must be
  *   simultaneously better at all of them than honest peers.
  */
-bool CConnman::AttemptToEvictConnection(bool evict_tx_relay_peer_only, std::optional<NodeId> protect_peer)
+bool CConnman::AttemptToEvictConnection(bool evict_tx_relay_peer_only, std::optional<NodeId> protect_peer, std::optional<NodeId> evict_for, const CService* evict_for_addr)
 {
     AssertLockNotHeld(m_nodes_mutex);
 
@@ -1757,6 +1757,72 @@ bool CConnman::AttemptToEvictConnection(bool evict_tx_relay_peer_only, std::opti
     for (CNode* pnode : m_nodes) {
         if (pnode->GetId() == *node_id_to_evict) {
             LogDebug(BCLog::NET, "selected %s connection for eviction, %s", pnode->ConnectionTypeAsString(), pnode->DisconnectMsg());
+            // Everything below is only evaluated when net debug logging is enabled.
+            const auto now{NodeClock::now()};
+            const auto ago{[&](NodeClock::time_point t) {
+                return t == NodeClock::epoch ? std::string{"never"} : strprintf("%ds", Ticks<std::chrono::seconds>(now - t));
+            }};
+            const auto describe{[&](CNode& node) {
+                CNodeStats stats;
+                node.CopyStats(stats);
+                std::string permissions;
+                for (const auto& permission : NetPermissions::ToStrings(stats.m_permission_flags)) {
+                    permissions += (permissions.empty() ? "" : "+") + permission;
+                }
+                return strprintf("%s, useragent=%s, version=%d, network=%s, transport=%s, mapped_as=%d, "
+                                 "txrelay=%d, bloom=%d, wanted_services=%d, connected=%ds, minping=%s, "
+                                 "last_block=%s, last_tx=%s, last_recv=%s, last_send=%s, recvbytes=%d, sendbytes=%d, "
+                                 "permissions=%s, prefer_evict=%d",
+                                 node.LogPeer(),
+                                 stats.cleanSubVer.empty() ? "<no user agent>" : stats.cleanSubVer,
+                                 stats.nVersion,
+                                 GetNetworkName(stats.m_network),
+                                 TransportTypeAsString(stats.m_transport_type),
+                                 GetMappedAS(node.addr),
+                                 node.m_relays_txs.load(),
+                                 node.m_bloom_filter_loaded.load(),
+                                 node.m_has_all_wanted_services.load(),
+                                 Ticks<std::chrono::seconds>(now - stats.m_connected),
+                                 stats.m_min_ping_time == NodeClock::duration::max() ? "n/a" : strprintf("%dms", Ticks<std::chrono::milliseconds>(stats.m_min_ping_time)),
+                                 ago(NodeClock::time_point{stats.m_last_block_time}),
+                                 ago(NodeClock::time_point{stats.m_last_tx_time}),
+                                 ago(stats.m_last_recv),
+                                 ago(stats.m_last_send),
+                                 stats.nRecvBytes,
+                                 stats.nSendBytes,
+                                 permissions.empty() ? "none" : permissions,
+                                 node.m_prefer_evict);
+            }};
+            const auto describe_evict_for{[&]() EXCLUSIVE_LOCKS_REQUIRED(m_nodes_mutex) -> std::string {
+                if (evict_for) {
+                    for (CNode* node : m_nodes) {
+                        if (node->GetId() == *evict_for) return describe(*node);
+                    }
+                    return strprintf("peer=%d", *evict_for);
+                }
+                // At accept time the new connection is not a peer yet, so its
+                // address is all we know about it.
+                if (evict_for_addr) {
+                    return strprintf("new connection%s, network=%s, mapped_as=%d",
+                                     fLogIPs ? strprintf(", peeraddr=%s", evict_for_addr->ToStringAddrPort()) : "",
+                                     GetNetworkName(evict_for_addr->GetNetClass()),
+                                     GetMappedAS(*evict_for_addr));
+                }
+                return "unknown";
+            }};
+            const auto describe_slots{[&]() EXCLUSIVE_LOCKS_REQUIRED(m_nodes_mutex) {
+                int inbound{0};
+                int tx_inbound{0};
+                for (const CNode* node : m_nodes) {
+                    if (node->fDisconnect || !node->IsInboundConn()) continue;
+                    ++inbound;
+                    if (node->m_relays_txs) ++tx_inbound;
+                }
+                return strprintf("reason=%s, inbound=%d/%d, tx_inbound=%d/%d",
+                                 evict_tx_relay_peer_only ? "tx-relay-full" : "inbound-full",
+                                 inbound, m_max_inbound, tx_inbound, m_max_inbound_full_relay);
+            }};
+            LogDebug(BCLog::NET, "evicted [%s] %s for %s", describe_slots(), describe(*pnode), describe_evict_for());
             TRACEPOINT(net, evicted_inbound_connection,
                 pnode->GetId(),
                 pnode->m_addr_name.c_str(),
@@ -1858,7 +1924,7 @@ void CConnman::CreateNodeFromAcceptedSocket(std::unique_ptr<Sock>&& sock,
 
     if (nInbound >= m_max_inbound)
     {
-        if (!AttemptToEvictConnection(/*evict_tx_relay_peer_only=*/false)) {
+        if (!AttemptToEvictConnection(/*evict_tx_relay_peer_only=*/false, /*protect_peer=*/std::nullopt, /*evict_for=*/std::nullopt, /*evict_for_addr=*/&addr)) {
             // No connection to evict, disconnect the new connection
             LogDebug(BCLog::NET, "failed to find an eviction candidate - connection dropped (full)\n");
             return;
@@ -2570,7 +2636,7 @@ int CConnman::GetExtraBlockRelayCount() const
     return std::max(block_relay_peers - m_max_outbound_block_relay, 0);
 }
 
-bool CConnman::EvictTxPeerIfFull(std::optional<NodeId> protect_peer)
+bool CConnman::EvictTxPeerIfFull(std::optional<NodeId> protect_peer, std::optional<NodeId> evict_for)
 {
     int tx_inbound_peers{0};
     {
@@ -2582,7 +2648,7 @@ bool CConnman::EvictTxPeerIfFull(std::optional<NodeId> protect_peer)
         }
     }
     if (tx_inbound_peers > m_max_inbound_full_relay) {
-        return AttemptToEvictConnection(/*evict_tx_relay_peer_only=*/true, protect_peer);
+        return AttemptToEvictConnection(/*evict_tx_relay_peer_only=*/true, protect_peer, evict_for);
     }
     return true;
 }

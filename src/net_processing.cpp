@@ -5426,7 +5426,7 @@ bool PeerManagerImpl::MaybeDiscourageAndDisconnect(CNode& pnode, Peer& peer)
 bool PeerManagerImpl::MaybeDisconnectForTxRelayCapacity(CNode& node, const std::string& msg_type, std::optional<NodeId> protect_peer)
 {
     if (!node.IsInboundConn() || !node.m_relays_txs) return false;
-    if (m_connman.EvictTxPeerIfFull(protect_peer)) return false;
+    if (m_connman.EvictTxPeerIfFull(protect_peer, /*evict_for=*/node.GetId())) return false;
 
     LogDebug(BCLog::NET, "failed to find a tx-relaying eviction candidate - connection dropped after %s message, peer=%d\n", msg_type, node.GetId());
     node.fDisconnect = true;
