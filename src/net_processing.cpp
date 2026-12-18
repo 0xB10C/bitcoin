@@ -342,6 +342,15 @@ struct Peer {
 
     /** A vector of addresses to send to the peer, limited to MAX_ADDR_TO_SEND. */
     std::vector<CAddress> m_addrs_to_send GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
+    /** Why an address was queued, for the addrknown log. */
+    struct AddrSource {
+        /** "relay", "getaddr" or "self" */
+        const char* type;
+        /** For "relay": the peer we received the address from. -1 otherwise. */
+        NodeId from;
+    };
+    /** Source of each entry in m_addrs_to_send (same index). Only used for logging. */
+    std::vector<AddrSource> m_addrs_to_send_src GUARDED_BY(NetEventsInterface::g_msgproc_mutex);
     /** Probabilistic filter to track recent addr messages relayed with this
      *  peer. Used to avoid relaying redundant addresses to this peer.
      *
@@ -1177,7 +1186,7 @@ private:
         EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, !m_peer_mutex);
 
     void AddAddressKnown(Peer& peer, const CAddress& addr) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex);
-    void PushAddress(Peer& peer, const CAddress& addr) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex);
+    void PushAddress(Peer& peer, const CAddress& addr, Peer::AddrSource src) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex);
 
     void LogBlockHeader(const CBlockIndex& index, const CNode& peer, bool via_compact_block);
 
@@ -1216,24 +1225,56 @@ static bool IsAddrCompatible(const Peer& peer, const CAddress& addr)
     return peer.m_wants_addrv2 || addr.IsAddrV1Compatible();
 }
 
+/** Always-on, never rate-limited logging of everything that touches Peer::m_addr_known.
+ *  Format: "[addrknown] ev=<event> key=value ...", single-space separated, no spaces or "="
+ *  inside values, fixed key order per event. The time is the regular log timestamp at the
+ *  start of the line (run with -logtimemicros for microseconds). */
+#define LogAddrKnown(fmt, ...) detail_LogWithSrcLoc(BCLog::LogFlags::ALL, util::log::Level::Info, util::log::NO_RATE_LIMIT, "[addrknown] " fmt, __VA_ARGS__)
+
+/** Timestamp of an address as unix seconds, for the addrknown log. */
+static int64_t AddrLogTime(const CAddress& addr)
+{
+    return TicksSinceEpoch<std::chrono::seconds>(addr.nTime);
+}
+
 void PeerManagerImpl::AddAddressKnown(Peer& peer, const CAddress& addr)
 {
     assert(peer.m_addr_known);
     peer.m_addr_known->insert(addr.GetKey());
 }
 
-void PeerManagerImpl::PushAddress(Peer& peer, const CAddress& addr)
+void PeerManagerImpl::PushAddress(Peer& peer, const CAddress& addr, Peer::AddrSource src)
 {
     // Known checking here is only to save space from duplicates.
     // Before sending, we'll filter it again for known addresses that were
     // added after addresses were pushed.
     assert(peer.m_addr_known);
-    if (addr.IsValid() && !peer.m_addr_known->contains(addr.GetKey()) && IsAddrCompatible(peer, addr)) {
-        if (peer.m_addrs_to_send.size() >= MAX_ADDR_TO_SEND) {
-            peer.m_addrs_to_send[m_rng.randrange(peer.m_addrs_to_send.size())] = addr;
-        } else {
-            peer.m_addrs_to_send.push_back(addr);
-        }
+    if (!addr.IsValid()) {
+        LogAddrKnown("ev=drop_queue peer=%d addr=%s ntime=%d src=%s from=%d reason=invalid\n", peer.m_id, addr.ToStringAddrPort(), AddrLogTime(addr), src.type, src.from);
+        return;
+    }
+    if (peer.m_addr_known->contains(addr.GetKey())) {
+        LogAddrKnown("ev=reject_queue peer=%d addr=%s ntime=%d src=%s from=%d\n", peer.m_id, addr.ToStringAddrPort(), AddrLogTime(addr), src.type, src.from);
+        return;
+    }
+    if (!IsAddrCompatible(peer, addr)) {
+        LogAddrKnown("ev=drop_queue peer=%d addr=%s ntime=%d src=%s from=%d reason=incompatible\n", peer.m_id, addr.ToStringAddrPort(), AddrLogTime(addr), src.type, src.from);
+        return;
+    }
+    peer.m_addrs_to_send_src.resize(peer.m_addrs_to_send.size(), Peer::AddrSource{"unknown", -1});
+    if (peer.m_addrs_to_send.size() >= MAX_ADDR_TO_SEND) {
+        const size_t pos{m_rng.randrange(peer.m_addrs_to_send.size())};
+        CAddress& evicted{peer.m_addrs_to_send[pos]};
+        Peer::AddrSource& evicted_src{peer.m_addrs_to_send_src[pos]};
+        LogAddrKnown("ev=queue_overwrite peer=%d addr=%s ntime=%d src=%s from=%d evicted=%s evicted_ntime=%d evicted_src=%s evicted_from=%d\n",
+                 peer.m_id, addr.ToStringAddrPort(), AddrLogTime(addr), src.type, src.from,
+                 evicted.ToStringAddrPort(), AddrLogTime(evicted), evicted_src.type, evicted_src.from);
+        evicted = addr;
+        evicted_src = src;
+    } else {
+        peer.m_addrs_to_send.push_back(addr);
+        peer.m_addrs_to_send_src.push_back(src);
+        LogAddrKnown("ev=queue peer=%d addr=%s ntime=%d src=%s from=%d qsize=%u\n", peer.m_id, addr.ToStringAddrPort(), AddrLogTime(addr), src.type, src.from, peer.m_addrs_to_send.size());
     }
 }
 
@@ -1785,6 +1826,9 @@ void PeerManagerImpl::FinalizeNode(const CNode& node)
         // destructed.
         PeerRef peer = RemovePeer(nodeid);
         assert(peer != nullptr);
+        if (peer->m_addr_relay_enabled) {
+            LogAddrKnown("ev=destroy peer=%d\n", nodeid);
+        }
     }
     CNodeState *state = State(nodeid);
     assert(state != nullptr);
@@ -2552,8 +2596,13 @@ void PeerManagerImpl::RelayAddress(NodeId originator,
         }
     };
 
+    LogAddrKnown("ev=relay addr=%s ntime=%d from=%d reachable=%d want=%u to1=%d to2=%d\n",
+             addr.ToStringAddrPort(), AddrLogTime(addr), originator, fReachable, nRelayNodes,
+             best[0].second ? best[0].second->m_id : -1,
+             (nRelayNodes > 1 && best[1].second) ? best[1].second->m_id : -1);
+
     for (unsigned int i = 0; i < nRelayNodes && best[i].first != 0; i++) {
-        PushAddress(*best[i].second, addr);
+        PushAddress(*best[i].second, addr, {"relay", originator});
     }
 }
 
@@ -5170,16 +5219,26 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
         }
         peer.m_getaddr_recvd = true;
 
+        peer.m_addrs_to_send_src.resize(peer.m_addrs_to_send.size(), Peer::AddrSource{"unknown", -1});
+        for (size_t i{0}; i < peer.m_addrs_to_send.size(); ++i) {
+            // Addresses queued before the GETADDR arrived are silently discarded.
+            LogAddrKnown("ev=queue_clear peer=%d addr=%s ntime=%d src=%s from=%d\n", pfrom.GetId(),
+                     peer.m_addrs_to_send[i].ToStringAddrPort(), AddrLogTime(peer.m_addrs_to_send[i]),
+                     peer.m_addrs_to_send_src[i].type, peer.m_addrs_to_send_src[i].from);
+        }
         peer.m_addrs_to_send.clear();
+        peer.m_addrs_to_send_src.clear();
         std::vector<CAddress> vAddr;
         if (pfrom.HasPermission(NetPermissionFlags::Addr)) {
             vAddr = m_connman.GetAddressesUnsafe(MAX_ADDR_TO_SEND, MAX_PCT_ADDR_TO_SEND, /*network=*/std::nullopt);
         } else {
             vAddr = m_connman.GetAddresses(pfrom, MAX_ADDR_TO_SEND, MAX_PCT_ADDR_TO_SEND);
         }
+        LogAddrKnown("ev=getaddr_begin peer=%d n=%u\n", pfrom.GetId(), vAddr.size());
         for (const CAddress &addr : vAddr) {
-            PushAddress(peer, addr);
+            PushAddress(peer, addr, {"getaddr", -1});
         }
+        LogAddrKnown("ev=getaddr_end peer=%d qsize=%u\n", pfrom.GetId(), peer.m_addrs_to_send.size());
         return;
     }
 
@@ -5746,6 +5805,7 @@ void PeerManagerImpl::MaybeSendAddr(CNode& node, Peer& peer, std::chrono::micros
         // bandwidth cost that we can incur by doing this (which happens
         // once a day on average).
         if (peer.m_next_local_addr_send != 0us) {
+            LogAddrKnown("ev=reset peer=%d\n", node.GetId());
             peer.m_addr_known->reset();
         }
         if (std::optional<CService> local_service = GetLocalAddrForPeer(node)) {
@@ -5755,6 +5815,8 @@ void PeerManagerImpl::MaybeSendAddr(CNode& node, Peer& peer, std::chrono::micros
                 // rate-limiting with limited start-tokens doesn't ignore it if the first
                 // message ends up containing multiple addresses.
                 if (IsAddrCompatible(peer, local_addr)) {
+                    // Note: this one bypasses m_addr_known entirely (neither checked nor inserted).
+                    LogAddrKnown("ev=self_initial peer=%d addr=%s ntime=%d\n", node.GetId(), local_addr.ToStringAddrPort(), AddrLogTime(local_addr));
                     std::vector<CAddress> self_announcement{local_addr};
                     if (peer.m_wants_addrv2) {
                         MakeAndPushMessage(node, NetMsgType::ADDRV2, CAddress::V2_NETWORK(self_announcement));
@@ -5764,7 +5826,8 @@ void PeerManagerImpl::MaybeSendAddr(CNode& node, Peer& peer, std::chrono::micros
                 }
             } else {
                 // All later self-announcements are sent together with the other addresses.
-                PushAddress(peer, local_addr);
+                LogAddrKnown("ev=self peer=%d addr=%s ntime=%d\n", node.GetId(), local_addr.ToStringAddrPort(), AddrLogTime(local_addr));
+                PushAddress(peer, local_addr, {"self", -1});
             }
         }
         peer.m_next_local_addr_send = current_time + m_rng.rand_exp_duration(AVG_LOCAL_ADDRESS_BROADCAST_INTERVAL);
@@ -5780,15 +5843,31 @@ void PeerManagerImpl::MaybeSendAddr(CNode& node, Peer& peer, std::chrono::micros
         // m_addrs_to_send. Recover by trimming the vector.
         peer.m_addrs_to_send.resize(MAX_ADDR_TO_SEND);
     }
+    peer.m_addrs_to_send_src.resize(peer.m_addrs_to_send.size(), Peer::AddrSource{"unknown", -1});
 
     // Remove addr records that the peer already knows about, and add new
     // addrs to the m_addr_known filter on the same pass.
-    auto addr_already_known = [&peer](const CAddress& addr) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex) {
-        bool ret = peer.m_addr_known->contains(addr.GetKey());
-        if (!ret) peer.m_addr_known->insert(addr.GetKey());
-        return ret;
-    };
-    std::erase_if(peer.m_addrs_to_send, addr_already_known);
+    const size_t queued{peer.m_addrs_to_send.size()};
+    // Same as std::erase_if(), but in index order so that each entry can be
+    // logged together with its source.
+    size_t kept{0};
+    for (size_t i{0}; i < queued; ++i) {
+        const CAddress& addr{peer.m_addrs_to_send[i]};
+        const Peer::AddrSource src{peer.m_addrs_to_send_src[i]};
+        const bool known{peer.m_addr_known->contains(addr.GetKey())};
+        if (!known) peer.m_addr_known->insert(addr.GetKey());
+        LogAddrKnown("ev=%s peer=%d addr=%s ntime=%d src=%s from=%d\n", known ? "reject_send" : "insert_send", peer.m_id, addr.ToStringAddrPort(), AddrLogTime(addr), src.type, src.from);
+        if (!known) {
+            if (kept != i) peer.m_addrs_to_send[kept] = peer.m_addrs_to_send[i];
+            ++kept;
+        }
+    }
+    peer.m_addrs_to_send.erase(peer.m_addrs_to_send.begin() + kept, peer.m_addrs_to_send.end());
+    peer.m_addrs_to_send_src.clear();
+
+    if (queued > 0) {
+        LogAddrKnown("ev=send peer=%d queued=%u sent=%u\n", node.GetId(), queued, peer.m_addrs_to_send.size());
+    }
 
     // No addr messages to send
     if (peer.m_addrs_to_send.empty()) return;
@@ -5956,6 +6035,7 @@ bool PeerManagerImpl::SetupAddressRelay(const CNode& node, Peer& peer)
         // or on first addr-related message we have received (inbound peers), initialize
         // m_addr_known.
         peer.m_addr_known = std::make_unique<CRollingBloomFilter>(5000, 0.001);
+        LogAddrKnown("ev=create peer=%d conn=%s net=%s\n", node.GetId(), node.ConnectionTypeAsString(), GetNetworkName(node.ConnectedThroughNetwork()));
     }
 
     return true;
@@ -5991,6 +6071,7 @@ void PeerManagerImpl::ProcessAddrs(std::string_view msg_type, CNode& pfrom, Peer
     peer.m_addr_token_timestamp = current_time;
 
     const bool rate_limited = !pfrom.HasPermission(NetPermissionFlags::Addr);
+    LogAddrKnown("ev=msg peer=%d type=%s n=%u tokens=%.1f\n", pfrom.GetId(), msg_type, vAddr.size(), peer.m_addr_token_bucket);
     uint64_t num_proc = 0;
     uint64_t num_rate_limit = 0;
     std::shuffle(vAddr.begin(), vAddr.end(), m_rng);
@@ -6003,6 +6084,7 @@ void PeerManagerImpl::ProcessAddrs(std::string_view msg_type, CNode& pfrom, Peer
         if (peer.m_addr_token_bucket < 1.0) {
             if (rate_limited) {
                 ++num_rate_limit;
+                LogAddrKnown("ev=skip_recv peer=%d addr=%s ntime=%d reason=ratelimit\n", pfrom.GetId(), addr.ToStringAddrPort(), AddrLogTime(addr));
                 continue;
             }
         } else {
@@ -6011,12 +6093,15 @@ void PeerManagerImpl::ProcessAddrs(std::string_view msg_type, CNode& pfrom, Peer
         // We only bother storing full nodes, though this may include
         // things which we would not make an outbound connection to, in
         // part because we may make feeler connections to them.
-        if (!MayHaveUsefulAddressDB(addr.nServices) && !HasAllDesirableServiceFlags(addr.nServices))
+        if (!MayHaveUsefulAddressDB(addr.nServices) && !HasAllDesirableServiceFlags(addr.nServices)) {
+            LogAddrKnown("ev=skip_recv peer=%d addr=%s ntime=%d reason=services\n", pfrom.GetId(), addr.ToStringAddrPort(), AddrLogTime(addr));
             continue;
+        }
 
         if (addr.nTime <= NodeSeconds{100000000s} || addr.nTime > current_time + 10min) {
             addr.nTime = std::chrono::time_point_cast<std::chrono::seconds>(current_time - 5 * 24h);
         }
+        LogAddrKnown("ev=insert_recv peer=%d addr=%s ntime=%d src=recv from=%d\n", pfrom.GetId(), addr.ToStringAddrPort(), AddrLogTime(addr), pfrom.GetId());
         AddAddressKnown(peer, addr);
         if (m_banman && (m_banman->IsDiscouraged(addr) || m_banman->IsBanned(addr))) {
             // Do not process banned/discouraged addresses beyond remembering we received them
