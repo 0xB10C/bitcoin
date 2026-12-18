@@ -34,6 +34,7 @@
 #include <scheduler.h>
 #include <serialize.h>
 #include <span.h>
+#include <streams.h>
 #include <tinyformat.h>
 #include <util/btcsignals.h>
 #include <util/fs.h>
@@ -1713,7 +1714,7 @@ std::pair<size_t, bool> CConnman::SocketSendData(CNode& node) const
  *   to forge.  In order to partition a node the attacker must be
  *   simultaneously better at all of them than honest peers.
  */
-bool CConnman::AttemptToEvictConnection(bool evict_tx_relay_peer_only, std::optional<NodeId> protect_peer)
+bool CConnman::AttemptToEvictConnection(bool evict_tx_relay_peer_only, std::optional<NodeId> protect_peer, std::optional<NodeId> evict_for, const CService* evict_for_addr)
 {
     AssertLockNotHeld(m_nodes_mutex);
 
@@ -1757,6 +1758,73 @@ bool CConnman::AttemptToEvictConnection(bool evict_tx_relay_peer_only, std::opti
     for (CNode* pnode : m_nodes) {
         if (pnode->GetId() == *node_id_to_evict) {
             LogDebug(BCLog::NET, "selected %s connection for eviction, %s", pnode->ConnectionTypeAsString(), pnode->DisconnectMsg());
+            // Everything below is only evaluated when net debug logging is enabled.
+            const auto now{NodeClock::now()};
+            const auto ago{[&](NodeClock::time_point t) {
+                return t == NodeClock::epoch ? std::string{"never"} : strprintf("%ds", Ticks<std::chrono::seconds>(now - t));
+            }};
+            const auto describe{[&](CNode& node) {
+                CNodeStats stats;
+                node.CopyStats(stats);
+                std::string permissions;
+                for (const auto& permission : NetPermissions::ToStrings(stats.m_permission_flags)) {
+                    permissions += (permissions.empty() ? "" : "+") + permission;
+                }
+                return strprintf("%s, useragent=%s, version=%d, network=%s, transport=%s, mapped_as=%d, "
+                                 "txrelay=%d, bloom=%d, wanted_services=%d, connected=%ds, minping=%s, "
+                                 "last_block=%s, last_tx=%s, last_recv=%s, last_send=%s, recvbytes=%d, sendbytes=%d, "
+                                 "permissions=%s, prefer_evict=%d, recent_reconnect=%d",
+                                 node.LogPeer(),
+                                 stats.cleanSubVer.empty() ? "<no user agent>" : stats.cleanSubVer,
+                                 stats.nVersion,
+                                 GetNetworkName(stats.m_network),
+                                 TransportTypeAsString(stats.m_transport_type),
+                                 GetMappedAS(node.addr),
+                                 node.m_relays_txs.load(),
+                                 node.m_bloom_filter_loaded.load(),
+                                 node.m_has_all_wanted_services.load(),
+                                 Ticks<std::chrono::seconds>(now - stats.m_connected),
+                                 stats.m_min_ping_time == NodeClock::duration::max() ? "n/a" : strprintf("%dms", Ticks<std::chrono::milliseconds>(stats.m_min_ping_time)),
+                                 ago(NodeClock::time_point{stats.m_last_block_time}),
+                                 ago(NodeClock::time_point{stats.m_last_tx_time}),
+                                 ago(stats.m_last_recv),
+                                 ago(stats.m_last_send),
+                                 stats.nRecvBytes,
+                                 stats.nSendBytes,
+                                 permissions.empty() ? "none" : permissions,
+                                 node.m_prefer_evict,
+                                 node.m_recent_reconnect);
+            }};
+            const auto describe_evict_for{[&]() EXCLUSIVE_LOCKS_REQUIRED(m_nodes_mutex) -> std::string {
+                if (evict_for) {
+                    for (CNode* node : m_nodes) {
+                        if (node->GetId() == *evict_for) return describe(*node);
+                    }
+                    return strprintf("peer=%d", *evict_for);
+                }
+                // At accept time the new connection is not a peer yet, so its
+                // address is all we know about it.
+                if (evict_for_addr) {
+                    return strprintf("new connection%s, network=%s, mapped_as=%d",
+                                     fLogIPs ? strprintf(", peeraddr=%s", evict_for_addr->ToStringAddrPort()) : "",
+                                     GetNetworkName(evict_for_addr->GetNetClass()),
+                                     GetMappedAS(*evict_for_addr));
+                }
+                return "unknown";
+            }};
+            const auto describe_slots{[&]() EXCLUSIVE_LOCKS_REQUIRED(m_nodes_mutex) {
+                int inbound{0};
+                int tx_inbound{0};
+                for (const CNode* node : m_nodes) {
+                    if (node->fDisconnect || !node->IsInboundConn()) continue;
+                    ++inbound;
+                    if (node->m_relays_txs) ++tx_inbound;
+                }
+                return strprintf("reason=%s, inbound=%d/%d, tx_inbound=%d/%d",
+                                 evict_tx_relay_peer_only ? "tx-relay-full" : "inbound-full",
+                                 inbound, m_max_inbound, tx_inbound, m_max_inbound_full_relay);
+            }};
+            LogDebug(BCLog::NET, "evicted [%s] %s for %s", describe_slots(), describe(*pnode), describe_evict_for());
             TRACEPOINT(net, evicted_inbound_connection,
                 pnode->GetId(),
                 pnode->m_addr_name.c_str(),
@@ -1798,6 +1866,67 @@ void CConnman::AcceptConnection(const ListenSocket& hListenSocket) {
     hListenSocket.AddSocketPermissionFlags(permission_flags);
 
     CreateNodeFromAcceptedSocket(std::move(sock), permission_flags, addr_bind, addr);
+}
+
+bool CConnman::RecordInboundAttempt(const CNetAddr& addr, NodeClock::time_point now)
+{
+    AssertLockNotHeld(m_recent_inbound_mutex);
+
+    // Start the key with the BIP155 serialization of the address, i.e. its
+    // network id and length followed by the address bytes. With the bare
+    // bytes, addresses of different networks would only be told apart by
+    // their length, and Tor and I2P addresses have the same length.
+    std::vector<unsigned char> key;
+    VectorWriter{key, /*nPosIn=*/0} << CNetAddr::V2(addr);
+    // Key IPv6 by /48: the entity this targets controls a whole /48 and could
+    // otherwise use a fresh /64 (or address) per attempt. Honest nodes that
+    // share a /48 are lumped together, which costs them little: it takes
+    // three attempts from the /48 within a window for one of them to be
+    // refused, and only while we are full. IPv4, Tor, I2P and CJDNS keep the
+    // full address. For tunnelled IPv6 the first 48 bits are not a site
+    // prefix: 6to4 (2002::/16) embeds the IPv4 address there, so it is keyed
+    // like IPv4, while Teredo (2001::/32) clients are lumped together by the
+    // first half of their server's IPv4 address.
+    if (addr.IsIPv6()) key.resize(/*network id and length*/ 2 + /*48 bits*/ 6);
+
+    LOCK(m_recent_inbound_mutex);
+    const auto elapsed{now - m_recent_inbound_rotated};
+    if (elapsed >= 2 * INBOUND_RECONNECT_WINDOW) {
+        // No rotation for more than two windows: both filters are stale.
+        m_recent_inbound_cur.reset();
+        m_recent_inbound_prev.reset();
+        m_recent_inbound_rotated = now;
+    } else if (elapsed >= INBOUND_RECONNECT_WINDOW) {
+        std::swap(m_recent_inbound_cur, m_recent_inbound_prev);
+        m_recent_inbound_cur.reset();
+        // Advance by exactly one window instead of to `now`: rotating late
+        // must not extend the lifetime of the entries being rotated.
+        m_recent_inbound_rotated += INBOUND_RECONNECT_WINDOW;
+    }
+    // The filters can't count, so a key uses one entry per attempt it made in
+    // a window, up to the threshold: key+1 for its first attempt, key+2 for
+    // its second, and so on. Attempts are only ever recorded in the current
+    // window, so they age out with the window they were made in instead of
+    // being refreshed by later ones.
+    key.push_back(0);
+    const auto attempts_in{[&](const CRollingBloomFilter& filter) EXCLUSIVE_LOCKS_REQUIRED(m_recent_inbound_mutex) {
+        for (int n{INBOUND_RECONNECT_THRESHOLD}; n > 0; --n) {
+            key.back() = static_cast<unsigned char>(n);
+            if (filter.contains(key)) return n;
+        }
+        return 0;
+    }};
+    const int in_cur{attempts_in(m_recent_inbound_cur)};
+    const int in_prev{attempts_in(m_recent_inbound_prev)};
+    // Inserting only what the count advances to caps the inserts per key per
+    // window at the threshold: every insert counts towards the filter's own
+    // generation rollover, and an address that retries every second must not
+    // push the others out.
+    if (in_cur < INBOUND_RECONNECT_THRESHOLD) {
+        key.back() = static_cast<unsigned char>(in_cur + 1);
+        m_recent_inbound_cur.insert(key);
+    }
+    return in_cur + in_prev >= INBOUND_RECONNECT_THRESHOLD;
 }
 
 void CConnman::CreateNodeFromAcceptedSocket(std::unique_ptr<Sock>&& sock,
@@ -1856,9 +1985,27 @@ void CConnman::CreateNodeFromAcceptedSocket(std::unique_ptr<Sock>&& sock,
         return;
     }
 
+    // Remember the address and check whether it connected recently. Inbound
+    // Tor connections all come from the local Tor proxy, so skip them (same
+    // reasoning as for AddWhitelistPermissionFlags above). Skip local and
+    // other non-routable addresses in general: behind a reverse proxy, a NAT
+    // or a container bridge all inbound peers arrive from the same private
+    // address, and treating that as one reconnecting entity would stop a full
+    // node from ever evicting for a new peer. NoBan peers are never dropped
+    // by this check, so don't track them either.
+    const bool recent_reconnect{!inbound_onion &&
+                                (addr.IsRoutable() || m_reconnect_check_local) &&
+                                !NetPermissions::HasFlag(permission_flags, NetPermissionFlags::NoBan) &&
+                                RecordInboundAttempt(addr, NodeClock::now())};
+    if (recent_reconnect && nInbound >= m_max_inbound) {
+        LogDebug(BCLog::NET, "connection%s dropped (reconnected too soon, inbound slots full)\n",
+                 fLogIPs ? strprintf(" from %s", addr.ToStringAddrPort()) : "");
+        return;
+    }
+
     if (nInbound >= m_max_inbound)
     {
-        if (!AttemptToEvictConnection(/*evict_tx_relay_peer_only=*/false)) {
+        if (!AttemptToEvictConnection(/*evict_tx_relay_peer_only=*/false, /*protect_peer=*/std::nullopt, /*evict_for=*/std::nullopt, /*evict_for_addr=*/&addr)) {
             // No connection to evict, disconnect the new connection
             LogDebug(BCLog::NET, "failed to find an eviction candidate - connection dropped (full)\n");
             return;
@@ -1891,6 +2038,7 @@ void CConnman::CreateNodeFromAcceptedSocket(std::unique_ptr<Sock>&& sock,
                              CNodeOptions{
                                  .permission_flags = permission_flags,
                                  .prefer_evict = discouraged,
+                                 .recent_reconnect = recent_reconnect,
                                  .recv_flood_size = nReceiveFloodSize,
                                  .use_v2transport = use_v2transport,
                              });
@@ -2570,7 +2718,7 @@ int CConnman::GetExtraBlockRelayCount() const
     return std::max(block_relay_peers - m_max_outbound_block_relay, 0);
 }
 
-bool CConnman::EvictTxPeerIfFull(std::optional<NodeId> protect_peer)
+bool CConnman::InboundTxRelayOverLimit() const
 {
     int tx_inbound_peers{0};
     {
@@ -2581,10 +2729,13 @@ bool CConnman::EvictTxPeerIfFull(std::optional<NodeId> protect_peer)
             }
         }
     }
-    if (tx_inbound_peers > m_max_inbound_full_relay) {
-        return AttemptToEvictConnection(/*evict_tx_relay_peer_only=*/true, protect_peer);
-    }
-    return true;
+    return tx_inbound_peers > m_max_inbound_full_relay;
+}
+
+bool CConnman::EvictTxPeerIfFull(std::optional<NodeId> protect_peer, std::optional<NodeId> evict_for)
+{
+    if (!InboundTxRelayOverLimit()) return true;
+    return AttemptToEvictConnection(/*evict_tx_relay_peer_only=*/true, protect_peer, evict_for);
 }
 
 std::unordered_set<Network> CConnman::GetReachableEmptyNetworks() const
@@ -4171,6 +4322,7 @@ CNode::CNode(NodeId idIn,
       m_dest(addrNameIn),
       m_inbound_onion{inbound_onion},
       m_prefer_evict{node_opts.prefer_evict},
+      m_recent_reconnect{node_opts.recent_reconnect},
       nKeyedNetGroup{nKeyedNetGroupIn},
       m_network_key{network_key},
       m_conn_type{conn_type_in},

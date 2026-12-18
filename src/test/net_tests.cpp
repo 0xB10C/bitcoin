@@ -18,6 +18,7 @@
 #include <span.h>
 #include <streams.h>
 #include <test/util/common.h>
+#include <test/util/logging.h>
 #include <test/util/net.h>
 #include <test/util/random.h>
 #include <test/util/setup_common.h>
@@ -1840,6 +1841,169 @@ BOOST_AUTO_TEST_CASE(addlocal_onlynet_externalip)
         g_reachable_nets.Add(net);
     }
     fDiscover = discover_orig;
+}
+
+BOOST_AUTO_TEST_CASE(inbound_reconnect_tracking)
+{
+    auto& connman{static_cast<ConnmanTestMsg&>(*m_node.connman)};
+    const auto addr{[](const std::string& s) { return LookupHost(s, /*fAllowLookup=*/false).value(); }};
+    const auto attempt{[&](const std::string& s, NodeClock::time_point t) { return connman.RecordInboundAttemptPublic(addr(s), t); }};
+    constexpr auto W{INBOUND_RECONNECT_WINDOW};
+    const auto t0{NodeClock::now()};
+
+    // The first two attempts from an address are not recent, the third is.
+    BOOST_CHECK(!attempt("1.2.3.4", t0));
+    BOOST_CHECK(!attempt("1.2.3.4", t0 + 1s));
+    BOOST_CHECK(attempt("1.2.3.4", t0 + 2s));
+    // Other IPv4 hosts are distinct keys.
+    BOOST_CHECK(!attempt("1.2.3.5", t0 + 2s));
+
+    // IPv6 is keyed by /48.
+    BOOST_CHECK(!attempt("2001:db8:1:2::1", t0 + 3s));
+    BOOST_CHECK(!attempt("2001:db8:1:3::1", t0 + 3s));
+    BOOST_CHECK(attempt("2001:db8:1:ffff:ffff:ffff:ffff:ffff", t0 + 3s));
+    BOOST_CHECK(!attempt("2001:db8:2::1", t0 + 3s));
+    // An IPv4 address and an IPv6 /48 starting with the same bytes don't collide.
+    BOOST_CHECK(!attempt("102:304:506::1", t0 + 4s));
+    // Neither do a Tor and an I2P address made of the same 32 bytes: the key
+    // includes the network.
+    const auto from_bip155{[](uint8_t network_id, const std::vector<uint8_t>& bytes) {
+        DataStream s;
+        s << network_id << bytes;
+        CNetAddr net_addr;
+        s >> CNetAddr::V2(net_addr);
+        return net_addr;
+    }};
+    const std::vector<uint8_t> same_bytes(32, 0x42);
+    const CNetAddr tor{from_bip155(/*network_id=*/4, same_bytes)};
+    const CNetAddr i2p{from_bip155(/*network_id=*/5, same_bytes)};
+    BOOST_REQUIRE(tor.IsTor());
+    BOOST_REQUIRE(i2p.IsI2P());
+    BOOST_REQUIRE(tor.GetAddrBytes() == i2p.GetAddrBytes());
+    BOOST_CHECK(!connman.RecordInboundAttemptPublic(tor, t0 + 4s));
+    BOOST_CHECK(!connman.RecordInboundAttemptPublic(tor, t0 + 4s));
+    BOOST_CHECK(!connman.RecordInboundAttemptPublic(i2p, t0 + 4s));
+    BOOST_CHECK(!connman.RecordInboundAttemptPublic(i2p, t0 + 4s));
+    BOOST_CHECK(connman.RecordInboundAttemptPublic(tor, t0 + 4s));
+    BOOST_CHECK(connman.RecordInboundAttemptPublic(i2p, t0 + 4s));
+    // 6to4 embeds the IPv4 address in the /48, so 6to4 hosts are keyed by it.
+    BOOST_CHECK(!attempt("2002:101:101::1", t0 + 4s));
+    BOOST_CHECK(!attempt("2002:101:102::1", t0 + 4s));
+    BOOST_CHECK(!attempt("2002:101:101::2", t0 + 4s));
+    BOOST_CHECK(attempt("2002:101:101::3", t0 + 4s));
+    // Teredo clients share a key when their servers share an IPv4 /16.
+    BOOST_CHECK(!attempt("2001:0:4136:e378::1", t0 + 4s));
+    BOOST_CHECK(!attempt("2001:0:4136:1::1", t0 + 4s));
+    BOOST_CHECK(attempt("2001:0:4136:ffff::1", t0 + 4s));
+    BOOST_CHECK(!attempt("2001:0:4137:e378::1", t0 + 4s));
+
+    // Still remembered one and a half windows after the last attempt.
+    BOOST_CHECK(attempt("1.2.3.4", t0 + W + W / 2));
+
+    // Forgotten two windows after the last attempt, with other traffic
+    // driving the rotations in between. The attempts of that other address
+    // are counted across the rotations.
+    BOOST_CHECK(!attempt("5.6.7.8", t0 + 2 * W + W / 2));
+    BOOST_CHECK(!attempt("5.6.7.8", t0 + 3 * W + W / 2));
+    BOOST_CHECK(!attempt("1.2.3.4", t0 + 3 * W + W / 2));
+    BOOST_CHECK(attempt("5.6.7.8", t0 + 3 * W + W / 2 + 1s));
+
+    // Forgotten after a quiet period of two windows, in which no attempt
+    // triggered a rotation.
+    BOOST_CHECK(!attempt("5.6.7.8", t0 + 5 * W + W / 2));
+    BOOST_CHECK(!attempt("1.2.3.4", t0 + 5 * W + W / 2));
+
+    // An address that keeps reconnecting at least twice per window stays
+    // recent indefinitely, also when an attempt lands right after a rotation.
+    const auto t1{t0 + 5 * W + W / 2};
+    BOOST_CHECK(!attempt("9.9.9.9", t1));
+    BOOST_CHECK(!attempt("9.9.9.9", t1 + 1s));
+    BOOST_CHECK(attempt("9.9.9.9", t1 + 2s));
+    BOOST_CHECK(attempt("9.9.9.9", t1 + W));
+    BOOST_CHECK(attempt("9.9.9.9", t1 + W + 1s));
+    BOOST_CHECK(attempt("9.9.9.9", t1 + 2 * W));
+    BOOST_CHECK(attempt("9.9.9.9", t1 + 2 * W + 1s));
+    BOOST_CHECK(attempt("9.9.9.9", t1 + 3 * W));
+
+    // An address that connects only once per window never counts as recent,
+    // however long it keeps doing so: attempts age out with the window they
+    // were made in, they are not refreshed by later ones.
+    const auto t2{t1 + 10 * W};
+    for (int i = 0; i < 6; ++i) {
+        BOOST_CHECK(!attempt("8.8.8.8", t2 + i * W));
+    }
+
+    // Rotating late must not extend the lifetime of the entries it rotates:
+    // the last attempt of this address is at u0+1s, so by u0+25min it is more
+    // than two windows old, even though an unrelated address rotated the
+    // filters at u0+19min.
+    const auto u0{t2 + 10 * W};
+    BOOST_CHECK(!attempt("10.0.0.1", u0));
+    BOOST_CHECK(!attempt("10.0.0.1", u0 + 1s));
+    BOOST_CHECK(!attempt("10.0.0.2", u0 + W + W * 9 / 10)); // unrelated, u0+19min
+    BOOST_CHECK(!attempt("10.0.0.1", u0 + 2 * W + W / 2));  // u0+25min
+
+    // One attempt in a window must not carry a count of two forward. Here the
+    // attempts are v0, v0+1s, v0+11min and v0+22min; by the last one only the
+    // v0+11min attempt is still inside the window, so it is not yet recent.
+    const auto v0{u0 + 10 * W};
+    BOOST_CHECK(!attempt("10.0.1.1", v0));
+    BOOST_CHECK(!attempt("10.0.1.1", v0 + 1s));
+    BOOST_CHECK(attempt("10.0.1.1", v0 + W + W / 10));     // v0+11min
+    BOOST_CHECK(!attempt("10.0.1.1", v0 + 2 * W + W / 5)); // v0+22min
+}
+
+BOOST_AUTO_TEST_CASE(inbound_reconnect_exempt_addresses)
+{
+    auto& connman{static_cast<ConnmanTestMsg&>(*m_node.connman)};
+    const std::string dropped_full{"failed to find an eviction candidate - connection dropped (full)"};
+    const std::string dropped_reconnect{"dropped (reconnected too soon, inbound slots full)"};
+
+    // Without inbound slots every accepted connection has to make room, and
+    // without peers there is nothing to evict: each attempt is dropped, and
+    // the log line tells whether it was treated as a recent reconnect.
+    const auto init{[&](bool check_local) {
+        CConnman::Options options;
+        options.m_max_automatic_connections = 0;
+        options.m_reconnect_check_local = check_local;
+        connman.Init(options);
+    }};
+    const auto accept{[&](const std::string& ip, const std::string& expected) {
+        ASSERT_DEBUG_LOG(expected);
+        connman.CreateNodeFromAcceptedSocketPublic(std::make_unique<StaticContentsSock>(""),
+                                                   NetPermissionFlags::None,
+                                                   CAddress{},
+                                                   CAddress{CService{LookupHost(ip, /*fAllowLookup=*/false).value(), 8333}, NODE_NONE});
+    }};
+
+    init(/*check_local=*/false);
+    for (const std::string ip : {"1.2.3.4", "2606:4700:1::1"}) {
+        accept(ip, dropped_full);
+        accept(ip, dropped_full);
+        accept(ip, dropped_reconnect);
+    }
+    // Local and other non-routable addresses are exempt: behind a reverse
+    // proxy, a NAT or a container bridge all peers share such an address.
+    for (const std::string ip : {"127.0.0.1", "::1", "10.0.0.1", "172.17.0.1", "192.168.1.1", "100.64.0.1", "169.254.1.1", "fd00::1", "fe80::1"}) {
+        for (int i{0}; i < 4; ++i) accept(ip, dropped_full);
+    }
+    // NoBan peers are exempt as well.
+    for (int i{0}; i < 4; ++i) {
+        ASSERT_DEBUG_LOG(dropped_full);
+        connman.CreateNodeFromAcceptedSocketPublic(std::make_unique<StaticContentsSock>(""),
+                                                   NetPermissionFlags::NoBan,
+                                                   CAddress{},
+                                                   CAddress{CService{LookupHost("5.6.7.8", /*fAllowLookup=*/false).value(), 8333}, NODE_NONE});
+    }
+
+    // The test-only option applies the check to them. The exempt attempts
+    // above were not recorded, so the count starts from zero.
+    init(/*check_local=*/true);
+    for (const std::string ip : {"127.0.0.1", "10.0.0.1"}) {
+        accept(ip, dropped_full);
+        accept(ip, dropped_full);
+        accept(ip, dropped_reconnect);
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()
